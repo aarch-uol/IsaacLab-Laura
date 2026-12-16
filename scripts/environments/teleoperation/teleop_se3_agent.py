@@ -64,93 +64,99 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.manager_based.manipulation.lift import mdp
 from isaaclab_tasks.utils import parse_env_cfg
-
+from isaacsim.util.debug_draw import _debug_draw
 # --- UDP Bridge imports ---
 import socket
 import json
 import time
 import numpy as np
+from isaaclab.safety.safety_barrier import JP_APF
+from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+import isaaclab.sim as sim_utils
+from enum import Enum
+import sys
 
-class BridgeClient:
-    def __init__(self, port=5005):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.addr = ('127.0.0.1', port)
-        self.sock.settimeout(0.5)
-        self._last_print_time = 0
+class Status(Enum):
+    OK = 0,
+    RISK = 1,
+    RECOVERY = 2
 
-    def publish_command(self, actions):
-        """Publish 7-DOF Cartesian target: [x, y, z, qx, qy, qz, qw]"""
-        if hasattr(actions, 'cpu'):
-            act_list = actions.cpu().numpy().flatten().tolist()
-        else:
-            act_list = np.array(actions).flatten().tolist()
+def draw_walls(draw_interface, x_min, x_max, y_min, y_max, z_min, z_max, colour=(1.0, 1.0, 0.0, 1.0)):
+    """Draws a wireframe box representing the APF boundaries."""
+    corners = [
+        [x_min, y_min, z_min], [x_max, y_min, z_min],
+        [x_max, y_max, z_min], [x_min, y_max, z_min],
+        [x_min, y_min, z_max], [x_max, y_min, z_max],
+        [x_max, y_max, z_max], [x_min, y_max, z_max]
+    ]
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7)
+    ]
+    point_list_1 = []
+    point_list_2 = []
+    for start, end in edges:
+        point_list_1.append(corners[start])
+        point_list_2.append(corners[end])
         
-        if len(act_list) < 7: return
+    colors = [colour] * len(point_list_1)
+    sizes = [2.0] * len(point_list_1)
+    draw_interface.draw_lines(point_list_1, point_list_2, colors, sizes)
+
+def get_desired_vel(env, actions, robot, ik_controller):
+    current_q = robot.data.joint_pos[:, 0:7]
+    hand_body_idx = robot.find_bodies("panda_hand")[0]
+    ee_frame = env.scene["ee_frame"]
+    ee_pos = ee_frame.data.target_pos_w[:, 0, :] - env.scene.env_origins
+    ee_quat = ee_frame.data.target_quat_w[:, 0, :]
+    
+    ee_body_idx = ee_frame.body_physx_index if hasattr(ee_frame, "body_physx_index") else 7
+    jacobian = robot.root_physx_view.get_jacobians()[:, hand_body_idx, :, 0:7]
+    delta_pose = actions[:, 0:6]
+    ik_controller.set_command(delta_pose, ee_pos=ee_pos, ee_quat=ee_quat)
+    q_target = ik_controller.compute(
+        ee_pos=ee_pos,
+        ee_quat=ee_quat,
+        jacobian=jacobian,
+        joint_pos=current_q,
+    )
+
+    dt = env.physics_dt
+    commanded_joint_vel = (q_target - current_q) / dt
+    commanded_joint_vel = torch.where(
+        torch.abs(commanded_joint_vel) < 1e-5,
+        torch.tensor(0.0, device=commanded_joint_vel.device, dtype=commanded_joint_vel.dtype),
+        commanded_joint_vel
+    )
+    QDOT_MAX = torch.tensor([1.175, 1.175, 1.175, 1.175, 1.610, 2.610, 2.610], device=env.device)
+    q_dot_des = torch.clamp(commanded_joint_vel, -QDOT_MAX, QDOT_MAX)
+    
+    return q_dot_des, q_target
+
+def print_live_dashboard(data, first_run=[True]):
+    """Overwrites a fixed multi-line block in the terminal using ANSI escape codes."""
+    lines = [
+        "==================== ROBOT TELEOP & SAFETY DASHBOARD ====================",
+        f" [Teleop Actions]   : {data['action'].detach().cpu().numpy().round(4)}",
+        f" [Desired q]        : {data['q_des'].detach().cpu().numpy().round(4)}",
+        f" [Current q]  : {data['joint_pos'].detach().cpu().numpy().round(4)}",
+        f" [Safety Status]    : {data['status'].name} (Val: {data['safety_val']:.4f})",
+        f" [Desired q_dot]    : {data['q_dot'].detach().cpu().numpy().round(4)}",
+        f" [Joint safety vals] : {data['joint_vals'].detach().cpu().numpy().round(4)}",
         
-        payload = {'type': 'cartesian', 'data': act_list[:7]}
-        self.sock.sendto(json.dumps(payload).encode(), self.addr)
+        "========================================================================="
+    ]
+    output = "\n".join(lines)
+    num_lines = len(lines)
+    
+    if not first_run[0]:
+        sys.stdout.write(f"\033[{num_lines}A\033[J")
+    else:
+        first_run[0] = False
         
-        # Throttled debug print (every 1 second)
-        curr_time = time.time()
-        if curr_time - self._last_print_time > 1.0:
-            print(f"DEBUG: Sent Cartesian to Bridge: {act_list}")
-            self._last_print_time = curr_time
-
-    def publish_joints(self, positions):
-        """Publish 7-DOF Joint positions"""
-        if hasattr(positions, 'cpu'):
-            pos_list = positions.cpu().numpy().flatten().tolist()
-        else:
-            pos_list = np.array(positions).flatten().tolist()
-        
-        if len(pos_list) < 7: return
-        
-        payload = {'type': 'joint', 'data': pos_list[:7]}
-        self.sock.sendto(json.dumps(payload).encode(), self.addr)
-
-        # Throttled debug print (every 1s)
-        curr_time = time.time()
-        if curr_time - self._last_print_time > 1.0:
-            print(f"DEBUG: Sent Joint Target to Bridge: {[round(p, 3) for p in pos_list[:7]]}")
-            self._last_print_time = curr_time
-
-    def open_gripper(self):
-        print("DEBUG: Sending Open Gripper to Bridge")
-        payload = {'type': 'gripper', 'width': 0.08}
-        self.sock.sendto(json.dumps(payload).encode(), self.addr)
-
-    def close_gripper(self):
-        print("DEBUG: Sending Close Gripper to Bridge")
-        payload = {'type': 'gripper', 'width': 0.0}
-        self.sock.sendto(json.dumps(payload).encode(), self.addr)
-
-    def get_robot_state(self):
-        payload = {'type': 'query'}
-        self.sock.sendto(json.dumps(payload).encode(), self.addr)
-        try:
-            data, _ = self.sock.recvfrom(2048)
-            return json.loads(data.decode())
-        except socket.timeout:
-            return None
-
-    def init_real(self, sim_pose):
-        print("[INFO] Initializing real robot synchronization via bridge...")
-        self.publish_command(sim_pose)
-        target_pos = np.array(sim_pose[:3])
-        
-        while True:
-            state = self.get_robot_state()
-            if state and state.get('real_pose'):
-                real_pos = np.array(state['real_pose']['pos'])
-                dist = np.linalg.norm(target_pos - real_pos)
-                print(f"[INFO] Distance to target: {dist:.4f}m")
-                if dist < 0.05:
-                    print("[INFO] Real robot synchronized with simulation!")
-                    break
-            else:
-                print("[INFO] Waiting for bridge on 127.0.0.1:5005...")
-            time.sleep(0.5)
-
+    sys.stdout.write(output + "\n")
+    sys.stdout.flush()
 
 def main() -> None:
     """
@@ -162,8 +168,7 @@ def main() -> None:
     Returns:
         None
     """
-    # Initialize UDP Bridge Client
-    bridge = BridgeClient()
+   
 
     # parse configuration
     env_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs)
@@ -195,10 +200,30 @@ def main() -> None:
         omni.log.error(f"Failed to create environment: {e}")
         simulation_app.close()
         return
+     # Define walls
+    x_min=-0.2
+    x_max=0.40
+    y_min=-0.73
+    y_max=0.73 
+    z_min=0.0 
+    z_max=0.9
+    draw_interface = _debug_draw.acquire_debug_draw_interface()
+    robot_state = Status.OK
+    
+
+    test_obst = [0.0, 0.0, 0.0, 0.0]
+    joint_apf = JP_APF(device=torch.device("cuda:0"), obst=test_obst)
+    joint_apf.model.eval()  
+    draw_interface = _debug_draw.acquire_debug_draw_interface()
+    draw_walls(draw_interface, x_min, x_max, y_min, y_max, z_min, z_max)
 
     # Flags for controlling teleoperation flow
     should_reset_recording_instance = False
     teleoperation_active = True
+
+    H_OK       = 0.01   # safety_val above this -> OK
+    H_REC      = 0.0001    # safety_val below this -> RECOVERY
+    H_EXIT_REC = 0.01 
 
     # Callback handlers
     def reset_recording_instance() -> None:
@@ -311,86 +336,99 @@ def main() -> None:
     teleop_interface.reset()
     prev_gripper_action = None
 
-    # # Sync real robot with simulation initial pose
-    # if bridge is not None:
-    #     # Get simulated robot initial EE pose
-    #     try:
-    #         # We use the observation manager to get the tracked end-effector pose
-    #         # Based on your environment info, these keys are available in the 'policy' group
-    #         obs_dict = env.observation_manager.compute_group("policy")
-            
-    #         # eef_pos is (num_envs, 3), eef_quat is (num_envs, 4)
-    #         eef_pos = obs_dict["eef_pos"][0].cpu().numpy()
-    #         eef_quat = obs_dict["eef_quat"][0].cpu().numpy() # [qw, qx, qy, qz]
-            
-    #         # ROS expects [qx, qy, qz, qw], Isaac uses [qw, qx, qy, qz]
-    #         sim_init_pose = [
-    #             float(eef_pos[0]), float(eef_pos[1]), float(eef_pos[2]),
-    #             float(eef_quat[1]), float(eef_quat[2]), float(eef_quat[3]), float(eef_quat[0])
-    #         ]
-    #         sim_pose = [0.5208, 0.0096, 0.3751, 0.0360, 0.7414, -0.0706, 0.6663]
-    #         print(f"Simulated robot initial pose: {sim_init_pose}")
-    #         # bridge.init_real(sim_init_pose)
-    #     except Exception as e:
-    #         print(f"[WARN] Could not retrieve sim initial pose from observations: {e}")
-    #         print("[INFO] Skipping real robot synchronization.")
+    ik_cfg = DifferentialIKControllerCfg(
+        command_type="pose", 
+        use_relative_mode=True, 
+        ik_method="dls"
+    )
+    ik_controller = DifferentialIKController(ik_cfg, num_envs=env.num_envs, device=env.device)
 
     print("Teleoperation started. Press 'R' to reset the environment.")
-
+    robot = env.unwrapped.scene["robot"]
     # simulate environment
     while simulation_app.is_running():
         try:
             # run everything in inference mode
-            with torch.inference_mode():
+            with torch.enable_grad():
                 # get device command
                 action = teleop_interface.advance()
-
+                actions = action.repeat(env.num_envs, 1).to(env.device)
+                q_dot_des, q_des = get_desired_vel(env, actions, robot, ik_controller)
+                joint_pos = robot.data.joint_pos[0, 0:7].unsqueeze(0)
+               # print(f"joint pos : {joint_pos}")
+                #print(f"q_doit  {q_dot_des}")
+                safety_val_t0, joint_vels_t0 = joint_apf.get_joint_vals(joint_pos, q_dot_des, 0.009)
+                safety_val = safety_val_t0[0].cpu().squeeze().tolist()
+                # ---------- state classification with hysteresis ----------
+                if robot_state == Status.RECOVERY and safety_val < H_EXIT_REC:
+                    pass                                   # stay in recovery until clearly out
+                elif safety_val >= H_OK:
+                    robot_state = Status.OK
+                elif safety_val >= H_REC:
+                    robot_state = Status.RISK
+                else:
+                    robot_state = Status.RECOVERY
+                wall_color = {Status.OK: (0.,1.,0.,1.), Status.RISK: (1.,1.,0.,1.), Status.RECOVERY: (1.,0.,0.,1.)}[robot_state]
+                draw_interface.clear_lines()
+                draw_walls(draw_interface, x_min, x_max, y_min, y_max, z_min, z_max, colour=wall_color)
                 # Only apply teleop commands when active
+                
+                # Assemble and print dashboard state block
+                dashboard_data = {
+                    "action": actions[0],
+                    "q_des": q_des[0],
+                    "q_dot": q_dot_des[0],
+                    "joint_pos": joint_pos,
+                    "status": robot_state,
+                    "safety_val": safety_val,
+                    "joint_vals": joint_vels_t0[0],
+                    
+                }
+                print_live_dashboard(dashboard_data)
                 if teleoperation_active:
                     # process actions
-                    actions = action.repeat(env.num_envs, 1).to(env.device)
-
-                    # Compute absolute pose for the ROS bridge
-                    """ with torch.no_grad():
-                        # Get latest observations from the 'policy' group
-                        obs_dict = env.observation_manager.compute_group("policy")
-                        eef_pos = obs_dict["eef_pos"] # (num_envs, 3)
-                        eef_quat = obs_dict["eef_quat"] # (num_envs, 4) -> [qw, qx, qy, qz]
-
-                        # Calculate absolute target for bridge (current + delta)
-                        # actions[:, 0:3] is the position delta
-                        abs_pos = eef_pos + actions[:, 0:3]
-                        
-                        # For orientation, we map Isaac [qw, qx, qy, qz] to ROS [qx, qy, qz, qw]
-                        # and keep the current orientation (or integrate if needed, but simple is better)
-                        abs_quat_ros = torch.cat([eef_quat[:, 1:], eef_quat[:, 0:1]], dim=-1)
-                        
-                        # Construct a 7-DOF absolute pose [x, y, z, qx, qy, qz, qw]
-                        abs_pose_bridge = torch.cat([abs_pos, abs_quat_ros], dim=-1)
-                        print(f"absolute pose: {eef_pos}, {eef_quat}")
-                        print(f"absolute pose action: {abs_pose_bridge}")
-                    # # ROS 2 Synchronization via Bridge """
-                    # if bridge is not None:
-                    #     # Send absolute pose to bridge
-                    #     bridge.publish_command(abs_pose_bridge[0])
-                        
-                    #     # Send joint positions for MoveIt 2
-                    #     obs_dict_full = env.observation_manager.compute_group("policy")
-                    #     if "joint_pos" in obs_dict_full:
-                    #         bridge.publish_joints(obs_dict_full["joint_pos"][0])
-
-                    #     # Handle gripper toggling
-                    #     curr_gripper = float(actions[0, -1])
-                    #     if prev_gripper_action is not None:
-                    #         if curr_gripper != prev_gripper_action:
-                    #             if curr_gripper > 0:
-                    #                 bridge.open_gripper()
-                    #             else:
-                    #                 bridge.close_gripper()
-                    #     prev_gripper_action = curr_gripper
-
+                    
+                    #print(f"Action: {actions}")
+                    # if torch.any(torch.abs(actions) > 0.001):
+                    #     print(f"Non-zero action commanded: {actions}")
+                    obs, reward, terminated, truncated, info = env.step(actions)
+                    policy_obs = obs['policy']
                     # apply actions (relative as intended by the environment)
-                    env.step(actions)
+                    # print(f"gripper actions: {actions[:,-1]}")
+                    #ee_pos = policy_obs['eef_pos']      # (N, 3)
+                    #ee_quat = policy_obs['eef_quat']    # (N, 4)
+                   # print(f"EE Pos: {ee_pos}, EE Quat: {ee_quat}")
+                    #object_pos = policy_obs['object_position']
+
+                    #print(f"EE Pos: {ee_pos}, EE Quat: {ee_quat}, \nOb Pos: {object_pos}")
+                    
+                    ##obj_pos_root = policy_obs["object_position"][0]  # Shape: (3,)
+                    #eef_pos_raw = policy_obs["eef_pos"][0]          # Shape: (3,)
+
+                    # Fetch robot base position relative to environment origin for comparison
+                    #robot_base_pos_w = env.scene["robot"].data.root_pos_w[0] - env.scene.env_origins[0, 0:3]
+
+                    # Compute EE position transformed into Robot Root frame
+                    # Note: If robot base quaternion isn't rotated (identity), simple subtraction works:
+                    #eef_pos_root = eef_pos_raw - robot_base_pos_w
+
+                    # Compute relative vector (Distance between EE fingertip and Object)
+                   # rel_delta = obj_pos_root - eef_pos_root
+
+                    # print("\n" + "=" * 60)
+                    # print(f"[DEBUG FRAME CHECK]")
+                    # print(f"  Robot Base (Env Frame):   {robot_base_pos_w.cpu().numpy().round(4)}")
+                    # print(f"  EE Pos (Raw Env Frame):   {eef_pos_raw.cpu().numpy().round(4)}")
+                    # print(f"  EE Pos (Robot Root Frame):{eef_pos_root.cpu().numpy().round(4)}")
+                    # print(f"  Obj Pos (Robot Root Frame):{obj_pos_root.cpu().numpy().round(4)}")
+                    # print(f"  --------------------------------------------------------")
+                    # print(f"  Delta (Obj - EEF in Root):{rel_delta.cpu().numpy().round(4)}")
+                    # print(f"  Euclidean Distance:       {torch.norm(rel_delta).item():.4f} m")
+                    # print("=" * 60 + "\n")
+                    # gripper = actions[:, -1:]
+                    # absolute_action = torch.cat([ee_pos, ee_quat, gripper], dim=-1)
+                   # print(f"joint positions: {policy_obs['joint_pos']}, gripper pos {policy_obs['eef_pos']}, gripper quat {policy_obs['eef_quat']}")
+                    #env.step(actions)
                 else:
                     env.sim.render()
 
@@ -399,7 +437,8 @@ def main() -> None:
                     should_reset_recording_instance = False
                     print("Environment reset complete")
         except Exception as e:
-            omni.log.error(f"Error during simulation step: {e}")
+            import traceback
+            omni.log.error(f"Error during simulation step: {e}\n{traceback.format_exc()}")
             break
 
     # close the simulator

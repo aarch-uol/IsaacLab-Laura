@@ -58,6 +58,10 @@ import argparse
 
 # Third-party imports
 import gymnasium as gym
+import sys
+
+# Aliasing gymnasium to gym for robomimic compatibility
+sys.modules["gym"] = gym
 import h5py
 import json
 import numpy as np
@@ -71,6 +75,7 @@ from collections import OrderedDict
 from torch.utils.data import DataLoader
 
 import psutil
+import wandb
 
 # Robomimic imports
 import robomimic.utils.env_utils as EnvUtils
@@ -84,8 +89,10 @@ from robomimic.utils.log_utils import DataLogger, PrintLogger
 
 # Isaac Lab imports (needed so that environment is registered)
 import isaaclab_tasks  # noqa: F401
-import isaaclab_tasks.manager_based.manipulation.pick_place  # noqa: F401
-
+from isaaclab_tasks.manager_based.manipulation.cube_lift import * # noqa: F401
+from isaaclab_tasks.manager_based.manipulation.cube_lift import mdp
+from isaaclab_tasks.manager_based.manipulation.cube_lift.mdp import franka_stack_events
+#from isaaclab_tasks.manager_based.manipulation.cube_lift.dev_ik_rel_env_place_vismot import CubeEnvCfg
 
 def normalize_hdf5_actions(config: Config, log_dir: str) -> list:
     """Normalizes actions in hdf5 dataset to [-1, 1] range.
@@ -134,7 +141,7 @@ def normalize_hdf5_actions(config: Config, log_dir: str) -> list:
             f[path] = normalized_data
 
         # Save the min and max values to log directory
-        with open(os.path.join(log_dir, "normalization_params.txt"), "w") as norm_f:
+        with open("docs/normalization_params.txt", "w") as norm_f:
             norm_f.write(f"min: {min}\n")
             norm_f.write(f"max: {max}\n")
 
@@ -240,6 +247,12 @@ def train(config: Config, device: str, log_dir: str, ckpt_dir: str, video_dir: s
         config.algo.optim_params[k]["num_epochs"] = config.train.num_epochs
 
     # setup for a new training run
+    wand_experiment_name = f"{config.experiment.name}"
+    run=wandb.init(
+        project=config.experiment.logging.wandb_proj_name,
+        name=wand_experiment_name
+    )
+
     data_logger = DataLogger(
         log_dir,
         config=config,
@@ -377,6 +390,7 @@ def train(config: Config, device: str, log_dir: str, ckpt_dir: str, video_dir: s
 
     # terminate logging
     data_logger.close()
+    run.finish()
 
 
 def main(args: argparse.Namespace):
@@ -388,6 +402,7 @@ def main(args: argparse.Namespace):
     # load config
     if args.task is not None:
         # obtain the configuration entry point
+        print(f"robomimic_{args.algo}_cfg_entry_point")
         cfg_entry_point_key = f"robomimic_{args.algo}_cfg_entry_point"
         task_name = args.task.split(":")[-1]
 
@@ -418,11 +433,16 @@ def main(args: argparse.Namespace):
     if args.name is not None:
         config.experiment.name = args.name
 
+    # little fix for WANDB
+    for stream in (sys.stdout, sys.stderr):
+        if not hasattr(stream, "isatty"):
+            stream.isatty = lambda: False
+
     if args.epochs is not None:
         config.train.num_epochs = args.epochs
 
     # change location of experiment directory
-    config.train.output_dir = os.path.abspath(os.path.join("./logs", args.log_dir, args.task))
+    config.train.output_dir = os.path.abspath(os.path.join("/docs", args.log_dir, args.task))
 
     # robomimic v0.5+ returns 4 values: log_dir, output_dir, video_dir, time_dir
     log_dir, ckpt_dir, video_dir, _ = TrainUtils.get_exp_dir(config)
@@ -483,7 +503,7 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
-
+    print(f"args : {args}")
     # run training
     main(args)
     # close sim app

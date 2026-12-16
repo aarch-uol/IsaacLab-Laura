@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
 from isaaclab.utils import configclass
@@ -16,17 +17,22 @@ from isaaclab_assets.robots.universal_robots import UR10_CFG
 from . import dev_env_cfg
 import isaaclab.sim as sim_utils
 from isaaclab.sensors import CameraCfg
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
 import math
 from isaaclab.managers import SceneEntityCfg
 from isaaclab_assets.glassware.glassware import ChemistryGlassware
+from isaaclab.markers.config import FRAME_MARKER_CFG 
 from isaaclab_tasks.manager_based.manipulation.cube_lift import mdp
 from isaaclab_tasks.manager_based.manipulation.cube_lift.mdp import franka_stack_events
-
+from isaaclab_tasks.manager_based.manipulation.cube_lift.lift_env_cfg import CubeEnvCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
+import numpy as np
+import torch
+from isaaclab.envs.mdp.actions.binary_joint_actions import *# BinaryJointPositionAction, BinaryJointPositionActionCfg
 ##
 # Pre-defined configs
 ##
-from isaaclab_assets.robots.franka import FRANKA_PANDA_HIGH_PD_CFG  # isort: skip
+from isaaclab_assets.robots.franka import FRANKA_PANDA_HIGH_PD_CFG , PANDA_OFFSET_ROBOTIQ_CFG, FRANKA_ROBOTIQ_GRIPPER_CFG, TEST# isort: skip
 #from isaaclab_assets.robots.universal_robots import UR10e_ROBOTIQ_GRIPPER_CFG
 
 ## add some cameras in
@@ -34,207 +40,309 @@ from isaaclab_assets.robots.franka import FRANKA_PANDA_HIGH_PD_CFG  # isort: ski
 ## this is fully configured for cosmos now! 
 
 @configclass
-class FrankaDevEnvVMCfg(dev_env_cfg.FrankaDevEnvCfg):
-    def __post_init__(self):
-        # post init of parent
-        super().__post_init__()
+class EventCfg():
+    """Configuration for events."""
+    reset_all = EventTerm(func=mdp.reset_scene_to_default, mode="reset")
+    randomise_object_scale = EventTerm(
+        func=mdp.randomize_rigid_body_scale,
+        mode="prestartup",
+        # params={
+        #     "scale_range": {"x": (0.4, 0.7), "y": (0.4, 0.7), "z": (0.5, 0.7)},
+        #     "asset_cfg": SceneEntityCfg("object", body_names="Object"),
+        # },
+        params={
+            "scale_range": {"x": (0.5, 0.5), "y": (0.5, 0.5), "z": (0.6, 0.6)},
+            "asset_cfg": SceneEntityCfg("object", body_names="object"),
+        },
+    #     params={
+    #         "scale_range": {"x": (1.0, 1.0), "y": (1.0, 1.0), "z": (1.0, 1.0)},
+    #         "asset_cfg": SceneEntityCfg("object", body_names="object"),
+    #     },
+    )
+    
+    reset_object_position = EventTerm(
+        func=mdp.reset_place_root_state_uniform,
+        mode="reset",
+        params={
+            "pose_range": {"x": (0,0.1), "y": (-0.1,0.3), "z": (0.022, 0.022)},
+            "velocity_range": {},
+            "asset_cfg": SceneEntityCfg("object", body_names="object"),
+            "asset2_cfg" : SceneEntityCfg("stirplate"),
+            "asset3_cfg" : SceneEntityCfg("scale")
+        },
+    )
 
-        
-        # put the beaker on the stir plate
-        glassware = ChemistryGlassware()
-        self.scene.stirplate = glassware.stirplate(pos=[0.5, 0.0, 0.01])
-        self.scene.scale = glassware.scale(pos=[0.3, -0.3, 0.01])
-        
-        #### Vision scene 
-        self.scene.wrist_cam = CameraCfg(
-            prim_path="{ENV_REGEX_NS}/Robot/panda_hand/wrist_cam",
-            update_period=0.0,
-            height=84,
-            width=84,
-            data_types=["rgb", "distance_to_image_plane"],
-            spawn=sim_utils.PinholeCameraCfg(
-                focal_length=24.0, focus_distance=400.0, horizontal_aperture=20.955, clipping_range=(0.1, 2)
-            ),
-            offset=CameraCfg.OffsetCfg(
-                pos=(0.13, 0.0, -0.15), rot=(-0.70614, 0.03701, 0.03701, -0.70614), convention="ros"
-            ),
-        )
-        self.rerender_on_reset = True
-        self.sim.render.antialiasing_mode = "OFF"  # disable dlss
+@configclass
+class ObservationsCfg:
+    """Observation specifications for the MDP."""
 
-        # List of image observations in policy observations
-        self.image_obs_list = ["table_cam", "wrist_cam"]
+    @configclass
+    class PolicyCfg(ObsGroup):
+        """Observations for policy group with state values."""
 
+        actions = ObsTerm(func=mdp.last_action)
+        joint_pos = ObsTerm(func=mdp.joint_pos_rel)
+        # for debugging 
+        #abs_joint_pos = ObsTerm(func=mdp.get_joint_pos)
 
-        # Set table view camera
-        self.scene.table_cam = CameraCfg(
-            prim_path="{ENV_REGEX_NS}/table_cam",
-            update_period=0.0,
-            height=200,
-            width=200,
-            data_types=["rgb", "semantic_segmentation", "normals","distance_to_image_plane"],
-            colorize_semantic_segmentation=True,
-            semantic_segmentation_mapping=SEMANTIC_MAPPING,
-            spawn=sim_utils.PinholeCameraCfg(
-                focal_length=24.0, focus_distance=400.0, horizontal_aperture=20.955, clipping_range=(0.1, 2)
-            ),
-            ### Where is this in the scene?
-            offset=CameraCfg.OffsetCfg(
-                pos=(1.0, 0.0, 0.4), rot=(0.35355, -0.61237, -0.61237, 0.35355), convention="ros"
-            ),
-        )
-
-
-        self.events.reset_object_position = EventTerm(
-            func=mdp.reset_place_root_state_uniform,
-            mode="reset",
-            params={
-                "pose_range": {"x": (0, 0.2), "y": (0, 0.25), "z": (0.02, 0.02)},
-                "velocity_range": {},
-                "asset_cfg": SceneEntityCfg("object", body_names="Object"),
-                "asset2_cfg" : SceneEntityCfg("stirplate"),
-                "asset3_cfg" : SceneEntityCfg("scale")
-
-            },
-        )
-
-        #### VISION BASED  EVENTS
-        self.events.randomize_light = EventTerm(
-            func=franka_stack_events.randomize_scene_lighting_domelight,
-            mode="reset",
-            params={
-                "intensity_range": (1500.0, 10000.0),
-                "color_variation": 0.4,
-                "textures": [
-                    f"{NVIDIA_NUCLEUS_DIR}/Assets/Skies/Indoor/hospital_room_4k.hdr",
-                    f"{NVIDIA_NUCLEUS_DIR}/Assets/Skies/Indoor/surgery_4k.hdr",
-                    f"{NVIDIA_NUCLEUS_DIR}/Assets/Skies/Studio/photo_studio_01_4k.hdr",
-                ],
-                "default_intensity": 3000.0,
-                "default_color": (0.75, 0.75, 0.75),
-                "default_texture": "",
-            },
-        )
-
-        self.events.randomize_table_visual_material = EventTerm(
-            func=franka_stack_events.randomize_visual_texture_material,
-            mode="reset",
-            params={
-                "asset_cfg": SceneEntityCfg("table"),
-                "textures": [
-                    f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Steel_Stainless/Steel_Stainless_BaseColor.png",
-                ],
-                "default_texture": (
-                    f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/SeattleLabTable/Materials/Textures/DemoTable_TableBase_BaseColor.png"
-                ),
-            },
-        )
-
-        # self.events.randomize_robot_arm_visual_texture = EventTerm(
-        #     func=franka_stack_events.randomize_visual_texture_material,
-        #     mode="reset",
-        #     params={
-        #         "asset_cfg": SceneEntityCfg("robot"),
-        #         "textures": [
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Aluminum_Cast/Aluminum_Cast_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Aluminum_Polished/Aluminum_Polished_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Brass/Brass_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Bronze/Bronze_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Brushed_Antique_Copper/Brushed_Antique_Copper_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Cast_Metal_Silver_Vein/Cast_Metal_Silver_Vein_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Copper/Copper_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Gold/Gold_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Iron/Iron_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/RustedMetal/RustedMetal_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Silver/Silver_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Steel_Carbon/Steel_Carbon_BaseColor.png",
-        #             f"{NVIDIA_NUCLEUS_DIR}/Materials/Base/Metals/Steel_Stainless/Steel_Stainless_BaseColor.png",
-        #         ],
-        #     },
-        # )
-
-        #### VISION BASED OBS
-        self.observations.policy.table_cam = ObsTerm(
+        joint_vel = ObsTerm(func=mdp.joint_vel_rel)
+        object_position = ObsTerm(func=mdp.object_position_in_robot_root_frame)
+        #cube_positions = ObsTerm(func=mdp.cube_positions_in_world_frame)
+        #cube_orientations = ObsTerm(func=mdp.cube_orientations_in_world_frame)
+        target_object_position = ObsTerm(func=mdp.target_position, params={"object_cfg": SceneEntityCfg("scale")})
+        eef_pos = ObsTerm(func=mdp.ee_frame_pos)
+        eef_quat = ObsTerm(func=mdp.ee_frame_quat)
+        gripper_pos = ObsTerm(func=mdp.gripper_pos)
+        table_cam = ObsTerm(
             func=mdp.image, params={"sensor_cfg": SceneEntityCfg("table_cam"), "data_type": "rgb", "normalize": False}
         )
-
-        #### for cosmos add the segmentation, normals and depth data
-        self.observations.table_cam_segmentation= ObsTerm(
-            func = mdp.image,
-            params = {
-                "sensor_cfg": SceneEntityCfg("table_cam"),
-                "data_type": "semantic_segmentation",
-                "normalize" : True,
-            }
-        )
-
-        self.observations.table_cam_normals= ObsTerm(
-            func=mdp.image,
-            params={
-                "sensor_cfg": SceneEntityCfg("table_cam"),
-                "data_type" : "normals",
-                "normalize" : True,
-            }
-        )
-
-        self.observations.table_cam_depth = ObsTerm(
-            func=mdp.image,
-            params={
-                "sensor_cfg": SceneEntityCfg("table_cam"),
-                "data_type": "distance_to_image_plane",
-                "normalize" : True,
-            }
-        )
-
-        ## wrist cam? do we have one? 
-
-        self.observations.policy.wrist_cam = ObsTerm(
+        wrist_cam = ObsTerm(
             func=mdp.image, params={"sensor_cfg": SceneEntityCfg("wrist_cam"), "data_type": "rgb", "normalize": False}
         )
 
 
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = False
 
-        #self.scene.robot = UR10e_ROBOTIQ_GRIPPER_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-        self.scene.robot = FRANKA_PANDA_HIGH_PD_CFG.replace(
-            prim_path="{ENV_REGEX_NS}/Robot",
-            init_state=ArticulationCfg.InitialStateCfg(
-                joint_pos={
-                    
-                    "panda_joint1":  0.3281,
-                    "panda_joint2": -0.3684,   
-                    "panda_joint3":  -0.2787,
-                    "panda_joint4": -2.6138,  
-                    "panda_joint5":  -2.7527,
-                    "panda_joint6":  2.4991,  #  +90° → keeps hand level
-                    "panda_joint7":  0.3331,
-                    "panda_finger_joint1": 0.04,   # open gripper
-                    "panda_finger_joint2": 0.04,
-                }
+    @configclass
+    class SubtaskCfg(ObsGroup):
+        """Observations for subtask group."""
+        grasp = ObsTerm(
+            func=mdp.object_grasped,
+            params={
+                "robot_cfg": SceneEntityCfg("robot"),
+                "ee_frame_cfg": SceneEntityCfg("ee_frame"),
+                "object_cfg": SceneEntityCfg("object"),
+            },
+        )
+        lift = ObsTerm(
+            func=mdp.is_object_lifted,
+            params={
+                "obj_cfg": SceneEntityCfg("object"),
+                "threshold" : 0.1
+            }
+        )
+        stacked = ObsTerm(
+            func=mdp.object_stacked,
+            params={
+                "robot_cfg": SceneEntityCfg("robot"),
+                "upper_object_cfg": SceneEntityCfg("object"),
+                "lower_object_cfg": SceneEntityCfg("scale"),
+            },
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = False
+
+    # observation groups
+    policy: PolicyCfg = PolicyCfg()
+    subtask_terms: SubtaskCfg = SubtaskCfg()
+
+@configclass
+class FrankaDevEnvVMCfg(dev_env_cfg.FrankaDevEnvCfg):
+   
+    def __post_init__(self):
+        # post init of parent
+        self.observations = ObservationsCfg()
+        self.events: EventCfg = EventCfg()
+        # Evaluation settings - maybe fix these ? 
+        self.eval_mode = False
+        self.eval_type = None
+        print("\n" + "="*50 + "\n[DEBUG] LOADED dev_ik_rel_env_place_vismot\n" + "="*50 + "\n")
+        from isaaclab.sensors import FrameTransformerCfg
+        from isaaclab.sensors.frame_transformer.frame_transformer_cfg import OffsetCfg
+
+        self.scene.ee_frame = None
+        super().__post_init__()
+       
+
+       
+
+        import carb
+        from isaacsim.core.utils.carb import set_carb_setting
+
+        carb_setting = carb.settings.get_settings()
+       # apply_semantic_label(self.scene.robot.prim_path, "Robot")
+       # apply_semantic_label(self.scene.table.prim_path, "table")
+        SEMANTIC_MAPPING = {
+            "class:object": (120, 230, 255, 255),
+            "class:stirplate": (255, 36, 66, 255),
+            "class:scale": (55, 255, 139, 255),
+            "class:table": (255, 237, 218, 255),
+            "class:ground": (100, 100, 100, 255),
+            "class:robot": (204, 110, 248, 255),
+            "class:Robot": (204, 110, 248, 255),
+            "class:UNLABELLED": (150, 150, 150, 255),
+            "class:BACKGROUND": (200, 200, 200, 255),
+        }
+
+        ## add some extra tables
+        self.scene.table2 = AssetBaseCfg(
+            prim_path="{ENV_REGEX_NS}/Table2",
+            init_state=AssetBaseCfg.InitialStateCfg(pos=[0, 0.75, 0], rot=[1.0, 0, 0, 0]),
+            #init_state=AssetBaseCfg.InitialStateCfg(pos=[0.5, 0, 0], rot=[0.707, 0, 0, 0.707]),
+            spawn=UsdFileCfg(usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/ThorlabsTable/table_instanceable.usd"),
+            #spawn=UsdFileCfg(usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/SeattleLabTable/table_instanceable.usd"),
+        )
+        self.scene.Table3 = AssetBaseCfg(
+            prim_path="{ENV_REGEX_NS}/Table3",
+            init_state=AssetBaseCfg.InitialStateCfg(pos=[0, -0.75, 0], rot=[1.0, 0, 0, 0]),
+            #init_state=AssetBaseCfg.InitialStateCfg(pos=[0.5, 0, 0], rot=[0.707, 0, 0, 0.707]),
+            spawn=UsdFileCfg(usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/ThorlabsTable/table_instanceable.usd"),
+            #spawn=UsdFileCfg(usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/SeattleLabTable/table_instanceable.usd"),
+        )
+        
+        # put the beaker on the stir plate
+        glassware = ChemistryGlassware()
+        self.scene.stirplate = glassware.IKAplate(pos=[0.1, 0.0, 0.01])
+        self.scene.scale = glassware.scale(pos=[0.15, -0.4, 0.01])
+        self.scene.object = glassware.beaker(pos=[0.2, 0.0, 0.01], name="object")
+        self.scene.table_cam = CameraCfg(
+            prim_path="{ENV_REGEX_NS}/table_cam",
+            update_period=0.0,
+            height=144,
+            width=144,
+            data_types=["rgb", "semantic_segmentation", "normals", "distance_to_image_plane"],
+            colorize_semantic_segmentation=True,
+            semantic_segmentation_mapping=SEMANTIC_MAPPING,
+            spawn=sim_utils.PinholeCameraCfg(
+                focal_length=24.0, focus_distance=400.0, horizontal_aperture=20.955, clipping_range=(0.1, 20)
+            ),
+            ### Where is this in the scene?
+            offset=CameraCfg.OffsetCfg(
+                #pos=(1.6, -0.3, 1.0), rot=(0.35355, -0.61237, -0.61237, 0.35355), convention="ros"
+                pos=(0.2,-1.6, 0.9), rot=(0.53730, -0.84339, 0.0, 0.0), convention="ros"
             ),
         )
-        # replace with relative position controller 
+        self.scene.wrist_cam = CameraCfg(
+            #prim_path="{ENV_REGEX_NS}/Robot/wrist_cam",
+            prim_path="{ENV_REGEX_NS}/Robot/franka_robotiq_2f_85_flattened/Gripper/Robotiq_2F_85/base_link/wrist_camera_flipped",
+            update_period=0.0,
+            height=144,
+            width=144,
+            data_types=["rgb", "distance_to_image_plane"],
+            # spawn=sim_utils.PinholeCameraCfg(
+            #     focal_length=2.4, focus_distance=28.0, horizontal_aperture=5.3, clipping_range=(0.1, 2)
+            # ),
+            spawn=None,
+            # offset=CameraCfg.OffsetCfg(
+            #     pos=(0.011, -0.031, 0.4), rot=(-0.4, 0.58, 0.57, -0.418), convention="ros"
+            # ),
+        )
+        self.viewer.eye = (-1.5, -0.3, 1.0)
+        self.rerender_on_reset = True
+       
+        self.sim.render.antialiasing_mode = "OFF"  # disable dlss
+        
+        # List of image observations in policy observations
+        self.image_obs_list = ["table_cam", "wrist_cam"]
+
+
+      
+        self.scene.robot=TEST.replace(
+            prim_path="{ENV_REGEX_NS}/Robot",
+        )
+       
+
         self.actions.arm_action = DifferentialInverseKinematicsActionCfg(
             asset_name="robot",
             joint_names=["panda_joint.*"],
-            body_name="panda_hand",
+            body_name="base_link",  # Robotiq 2F-85 base flange (gripper mount); matches ee_pos/ee_quat helpers
             controller=DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls"),
-            scale=0.5,
-            body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=[0.0, 0.0, 0.0]),
+            scale=0.5,#trained with 0.5
+            #body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=[0.14, 0.0, 0.0]),
+            # Robotiq 2F-85 max height base flange -> fingertip is 162.8mm (per Robotiq spec).
+            # Uncomment to control the fingertip plane instead of the base flange.
+            body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=[0.1628, 0.0, 0.0], rot=[0.5, -0.5, 0.5, -0.5]),
+            
         )
-        #self.terminations.success=DoneTerm(func=mdp.object_stacked_upright, params={"lower_object_cfg": SceneEntityCfg("scale")})
+        # self.actions.arm_action = DifferentialInverseKinematicsActionCfg(
+        #     asset_name="robot",
+        #     joint_names=["panda_joint.*"],
+        #     body_name="base_link",
+        #     controller=DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls"),
+        #     scale=1.0,
+        #     # Match the TCP offset of your horizontal Robotiq gripper
+        #     body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(
+        #         pos=[0.14, 0.0, 0.0], 
+        #         rot=[0.5, -0.5, 0.5, -0.5]
+        #     ),
+        # )
 
-        #self.observations.subtask_terms.appr_goal=ObsTerm(func=mdp.is_object_lifted, params={"threshold":0.15}
-        #)
+        self.actions.gripper_action = BinaryJointPositionZeroToOneActionCfg(
+            asset_name="robot",
+            joint_names=["finger_joint"],
+            open_command_expr={"finger_joint": 0.0},
+            close_command_expr={"finger_joint": np.pi / 4},
+        )
+        
+        # Match this here as well
+        self.gripper_joint_names = ["finger_joint"]
+        self.gripper_open_val = 0.0
+        self.gripper_threshold = 0.005
+        # Set the body name for the end effector
+        self.commands.object_pose.body_name = "panda_link7"
        
+        custom_marker_cfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/FrameTransformer")
+        custom_marker_cfg.markers["frame"].scale = (0.1, 0.1, 0.1)
+
+        self.scene.ee_frame = FrameTransformerCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/franka_robotiq_2f_85_flattened/panda_link0",
+            debug_vis=False,
+            visualizer_cfg=custom_marker_cfg,
+            target_frames=[
+            #     FrameTransformerCfg.FrameCfg(
+            #         prim_path=f"{{ENV_REGEX_NS}}/Robot/franka_robotiq_2f_85_flattened/panda_link{i}",
+            #         name=f"panda_link{i}",
+            #     )
+            #     for i in range(8)
+            # ] + [
+            #     FrameTransformerCfg.FrameCfg(
+            #         prim_path="{ENV_REGEX_NS}/Robot/franka_robotiq_2f_85_flattened/Gripper/Robotiq_2F_85/base_link",
+            #         name="gripper_base",
+            #     ),
+                FrameTransformerCfg.FrameCfg(
+                    prim_path="{ENV_REGEX_NS}/Robot/franka_robotiq_2f_85_flattened/Gripper/Robotiq_2F_85/base_link",
+                    name="eef_frame",
+                    #offset=OffsetCfg(pos=[0.1628, 0.0, 0.0], rot=[1.0,0,0,0]),
+                    offset=OffsetCfg(pos=[0.1628, 0.0, 0.0], rot=[0.5, -0.5, 0.5, -0.5]),
+                ),
+            ],
+        )
+       
+      
 
 
+#  self.observations.policy.enable_corruption = False
+class BinaryJointPositionZeroToOneAction(mdp.BinaryJointPositionAction):
+    # override
+    def process_actions(self, actions: torch.Tensor):
+        # store the raw actions
+        self._raw_actions[:] = actions
+        # compute the binary mask
+        if actions.dtype == torch.bool:
+            # true: close, false: open
+            binary_mask = actions == 0
+        else:
+            # true: close, false: open
+            binary_mask = actions > 0.5
+        # compute the command
+        self._processed_actions = torch.where(
+            binary_mask, self._close_command, self._open_command
+        )
+        if self.cfg.clip is not None:
+            self._processed_actions = torch.clamp(
+                self._processed_actions,
+                min=self._clip[:, :, 0],
+                max=self._clip[:, :, 1],
+            )
 @configclass
-class FrankaCubeEnvCfg_PLAY(FrankaDevEnvVMCfg):
-    def __post_init__(self):
-        # post init of parent
-        super().__post_init__()
-        # make a smaller scene for play
-        self.scene.num_envs = 50
-        self.scene.env_spacing = 2.5
-        # disable randomization for play
-        self.observations.policy.enable_corruption = False
+class BinaryJointPositionZeroToOneActionCfg(mdp.BinaryJointPositionActionCfg):
+    """Configuration for the binary joint position action term.
+
+    See :class:`BinaryJointPositionAction` for more details.
+    """
+
+    class_type = BinaryJointPositionZeroToOneAction

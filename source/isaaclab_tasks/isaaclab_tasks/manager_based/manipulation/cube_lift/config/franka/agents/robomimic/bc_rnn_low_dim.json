@@ -1,26 +1,26 @@
 {
     "algo_name": "bc",
     "experiment": {
-        "name": "vial_insert",
-        "validate": true,
+        "name": "visuomotor_place_vial_BC_copied_hyperparams",
+        "validate": false,
         "logging": {
             "terminal_output_to_txt": true,
             "log_tb": true,
             "log_wandb": true,
-            "wandb_proj_name": "vial_insert_1.0_mix"
+            "wandb_proj_name": "visuomotor_place_BC"
         },
         "save": {
             "enabled": true,
             "every_n_seconds": null,
-            "every_n_epochs": null,
+            "every_n_epochs": 100,
             "epochs": [],
-            "on_best_validation": true,
+            "on_best_validation": false,
             "on_best_rollout_return": true,
             "on_best_rollout_success_rate": true
         },
         "epoch_every_n_steps": 100,
         "validation_epoch_every_n_steps": 10,
-        "env": "Dev-IK-Rel-Insert-v0",
+        "env": "Dev-IK-Rel-lift-vismot-v0",
         "additional_envs": null,
         "render": false,
         "render_video": true,
@@ -37,12 +37,12 @@
     "train": {
         "data": null,
         "output_dir": "/workspace/isaaclab/docs/training_runs/bc_rnn",
-        "num_data_workers": 4,
+        "num_data_workers": 0,
         "hdf5_cache_mode": "low_dim",
-        "hdf5_use_swmr": true,
+        "hdf5_use_swmr": false,
         "hdf5_normalize_obs": false,
-        "hdf5_filter_key": "train",
-        "hdf5_validation_filter_key": "valid",
+        "hdf5_filter_key": null,
+        "hdf5_validation_filter_key": null,
         "seq_length": 16,
         "dataset_keys": [
             "actions",
@@ -54,8 +54,8 @@
         ],
         "goal_mode": null,
         "cuda": true,
-        "batch_size": 100,
-        "num_epochs": 1500,
+        "batch_size": 16,
+        "num_epochs": 600,
         "seed": 101
     },
     "algo": {
@@ -64,7 +64,7 @@
                 "optimizer_type": "adam",
                 "learning_rate": {
                     "initial": 0.0001,
-                    "decay_factor": 0.01,
+                    "decay_factor": 0.1,
                     "epoch_schedule": [],
                     "scheduler_type": "multistep"
                 },
@@ -87,8 +87,8 @@
         },
         "rnn": {
             "enabled": true,
-            "horizon": 100,
-            "hidden_dim": 400,
+            "horizon": 16,
+            "hidden_dim": 512,
             "rnn_type": "LSTM",
             "num_layers": 2,
             "open_loop": false,
@@ -107,12 +107,42 @@
                     "object_position",
                     "target_object_position",
                     "joint_pos",
-                    "joint_vel",
-                    "actions"
+                    "joint_vel"
                 ],
-                "rgb": [],
+                "rgb": [
+                    "table_cam",
+                    "wrist_cam"
+                ],
                 "depth": [],
                 "scan": []
+            }
+        },
+        "encoder": {
+            "low_dim": {
+                "core_class": null,
+                "core_kwargs": {},
+                "obs_randomizer_class": null,
+                "obs_randomizer_kwargs": {}
+            },
+            "rgb": {
+                "core_class": "VisualCore",
+                "core_kwargs": {
+                    "feature_dimension": 64,
+                    "backbone_class": "ResNet18Conv",
+                    "backbone_kwargs": {
+                        "pretrained": false,
+                        "input_coord_conv": false
+                    },
+                    "pool_class": "SpatialSoftmax",
+                    "pool_kwargs": {
+                        "num_kp": 32,
+                        "learnable_temperature": false,
+                        "temperature": 1.0,
+                        "noise_std": 0.0
+                    }
+                },
+                "obs_randomizer_class": null,
+                "obs_randomizer_kwargs": {}
             }
         }
     }

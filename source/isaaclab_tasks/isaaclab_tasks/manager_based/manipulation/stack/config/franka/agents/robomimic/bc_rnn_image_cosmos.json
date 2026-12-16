@@ -27,7 +27,7 @@
     },
     "train": {
         "data": null,
-        "num_data_workers": 4,
+        "num_data_workers": 0,
         "hdf5_cache_mode": "low_dim",
         "hdf5_use_swmr": true,
         "hdf5_load_next_obs": false,
@@ -155,7 +155,8 @@
                     "gripper_pos"
                 ],
                 "rgb": [
-                    "table_cam"
+                    "table_cam",
+                    "wrist_cam"
                 ],
                 "depth": [],
                 "scan": []

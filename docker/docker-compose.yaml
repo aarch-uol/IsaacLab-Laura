@@ -51,6 +51,9 @@ x-default-isaac-lab-volumes: &default-isaac-lab-volumes
   - type: bind
     source: ../tools
     target: ${DOCKER_ISAACLAB_PATH}/tools
+  - type: bind
+    source: ../ros2
+    target: ${DOCKER_ISAACLAB_PATH}/ros2
     # The effect of these volumes is twofold:
     # 1. Prevent root-owned files from flooding the _build and logs dir
     #    on the host machine
@@ -94,6 +97,7 @@ services:
     build:
       context: ../
       dockerfile: docker/Dockerfile.base
+      network: host
       args:
         - ISAACSIM_BASE_IMAGE_ARG=${ISAACSIM_BASE_IMAGE}
         - ISAACSIM_VERSION_ARG=${ISAACSIM_VERSION}
@@ -105,6 +109,7 @@ services:
     environment: *default-isaac-lab-environment
     volumes: *default-isaac-lab-volumes
     network_mode: host
+    ipc: host
     deploy: *default-isaac-lab-deploy
     # This is the entrypoint for the container
     entrypoint: bash
@@ -114,6 +119,7 @@ services:
     - /dev/hidraw0:/dev/hidraw0
     - /dev/hidraw1:/dev/hidraw1
     - /dev/hidraw2:/dev/hidraw2
+    - /dev/hidraw3:/dev/hidraw3
 
   # This service adds a ROS2 Humble
   # installation on top of the base image
@@ -125,6 +131,7 @@ services:
     build:
       context: ../
       dockerfile: docker/Dockerfile.ros2
+      network: host
       args:
         # ROS2_APT_PACKAGE will default to NONE. This is to
         # avoid a warning message when building only the base profile
@@ -138,6 +145,7 @@ services:
     environment: *default-isaac-lab-environment
     volumes: *default-isaac-lab-volumes
     network_mode: host
+    ipc: host
     deploy: *default-isaac-lab-deploy
     # This is the entrypoint for the container
     entrypoint: bash
@@ -147,6 +155,35 @@ services:
     - /dev/hidraw0:/dev/hidraw0
     - /dev/hidraw1:/dev/hidraw1
     - /dev/hidraw2:/dev/hidraw2
+    - /dev/hidraw3:/dev/hidraw3
+
+# installs CuRobo
+  curobo:
+    profiles: [ "curobo" ]
+    env_file:
+      - .env.base
+      - .env.curobo
+    build:
+      context: ../
+      dockerfile: docker/Dockerfile.curobo
+      network: host
+      args:
+        - DOCKER_NAME_SUFFIX=${DOCKER_NAME_SUFFIX-}
+    image: isaac-lab-curobo${DOCKER_NAME_SUFFIX-}
+    container_name: isaac-lab-curobo${DOCKER_NAME_SUFFIX-}
+    environment: *default-isaac-lab-environment
+    volumes: *default-isaac-lab-volumes
+    network_mode: host
+    ipc: host
+    deploy: *default-isaac-lab-deploy
+    entrypoint: bash
+    stdin_open: true
+    tty: true
+    devices:
+      - /dev/hidraw0:/dev/hidraw0
+      - /dev/hidraw1:/dev/hidraw1
+      - /dev/hidraw2:/dev/hidraw2
+      - /dev/hidraw3:/dev/hidraw3
 
 volumes:
   # isaac-sim
